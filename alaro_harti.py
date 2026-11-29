@@ -30,6 +30,10 @@ import sys
 import time
 import urllib.error
 import urllib.request
+try:
+    import cloud_patch  # noqa: F401  publicare robustă pe GitHub: arbori mari pe bucăți, reîncercări (vezi cloud_patch.py)
+except ImportError:
+    pass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
