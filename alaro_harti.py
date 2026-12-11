@@ -108,7 +108,9 @@ def latest_run():
     if not found:
         raise RuntimeError("nu am găsit fișiere alaro4_grib_* în lista ANM")
     run = max(found)
-    return run, sorted(found[run])
+    # +00 (analiza) a apărut în lista ANM din 10.12.2026, dar fără câmpurile de prognoză (t2m, prectot, mslp, nori…):
+    # oprea toată actualizarea („lipsesc …”). Ca înainte, hărțile încep de la primul termen de prognoză (+06 h)
+    return run, sorted(h for h in found[run] if h > 0)
 
 
 def ibm_float(b):
