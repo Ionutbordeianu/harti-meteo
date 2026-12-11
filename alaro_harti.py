@@ -103,14 +103,26 @@ def http(url, rng=None, tries=4):
 def latest_run():
     html = http(BASE).decode("utf-8", "replace")
     found = {}
-    for run, hh in re.findall(r"alaro4_grib_(\d{10})_(\d{2})\b", html):
-        found.setdefault(run, set()).add(int(hh))
-    if not found:
+    # lista Apache: numele, data și mărimea; din 11.12.2026 ANM publică uneori fișiere goale (mărime 0) — o rulare
+    # cu vreun fișier gol e sărită și se ia cea mai nouă rulare completă
+    sizes = {}
+    for run, hh, sz in re.findall(r"alaro4_grib_(\d{10})_(\d{2})</a>\s+\S+\s+\S+\s+(\S+)", html):
+        sizes.setdefault(run, {})[int(hh)] = sz
+    if not sizes:
+        for run, hh in re.findall(r"alaro4_grib_(\d{10})_(\d{2})\b", html):
+            sizes.setdefault(run, {})[int(hh)] = "?"
+    if not sizes:
         raise RuntimeError("nu am găsit fișiere alaro4_grib_* în lista ANM")
-    run = max(found)
-    # +00 (analiza) a apărut în lista ANM din 10.12.2026, dar fără câmpurile de prognoză (t2m, prectot, mslp, nori…):
-    # oprea toată actualizarea („lipsesc …”). Ca înainte, hărțile încep de la primul termen de prognoză (+06 h)
-    return run, sorted(h for h in found[run] if h > 0)
+    # +00 (analiza, apărută din 10.12.2026) nu are câmpurile de prognoză: hărțile încep, ca înainte, de la +06 h
+    ok = {r: sorted(h for h in d if h > 0) for r, d in sizes.items()
+          if d and all(v not in ("0", "-") for h, v in d.items() if h > 0)}
+    ok = {r: hs for r, hs in ok.items() if hs}
+    if not ok:
+        raise RuntimeError("nicio rulare ALARO-4 completă în lista ANM (fișiere goale)")
+    run = max(ok)
+    if run != max(sizes):
+        log.warning("rularea %s are fișiere goale la ANM; folosesc %s", max(sizes), run)
+    return run, ok[run]
 
 
 def ibm_float(b):
@@ -207,9 +219,70 @@ def fetch_hour(run, h):
     fields = {}
     parse_messages(http(url), fields)
     missing = set(WANT.values()) - set(fields)
+    need = REQUIRED - set(fields)
+    if need:
+        raise RuntimeError("+%02dh: lipsesc câmpurile esențiale %s" % (h, ", ".join(sorted(need))))
     if missing:
-        raise RuntimeError("+%02dh: lipsesc %s" % (h, ", ".join(sorted(missing))))
+        fill_missing(fields, missing)
     return fields
+
+
+# ---------------- set redus ANM (din 10.12.2026: 26 de câmpuri în loc de toate) ----------------
+# esențiale: temperatura, umezeala și vântul la sol, precipitațiile, nebulozitatea totală și 1000/850/700/500 hPa
+REQUIRED = {"t2m", "rh2m", "u10", "v10", "prectot", "tcc"} | {"%s%d" % (n, L) for n in ("t", "z", "u", "v", "rh")
+                                                            for L in (1000, 850, 700, 500)}
+MISSING = set()      # câmpurile lipsă la rularea curentă (se scriu în meta: pagina ascunde produsele lor)
+DERIVED = set()      # câmpurile calculate din celelalte (se scriu în meta)
+_ZS_FULL = None
+
+
+def orog_full():
+    """relieful pe grila ALARO întreagă (m), din relieful comun ALADIN 2,3 km netezit la rezoluția ALARO (~4 km);
+       în afara lui (est de 30° E, mare și câmpie) 0 m"""
+    global _ZS_FULL
+    if _ZS_FULL is None:
+        zf = gblur(relief(), SIGMA_M)
+        lon = LON1 + np.arange(NI) * DLON; lat = LAT1 + np.arange(NJ) * DLAT
+        fi = np.round((lon - FLON0) / FDLON).astype(int); fj = np.round((lat - FLAT0) / FDLAT).astype(int)
+        oki = (fi >= 0) & (fi < CW); okj = (fj >= 0) & (fj < CH)
+        z = np.zeros((NJ, NI), np.float32)
+        z[np.ix_(okj, oki)] = zf[np.ix_(fj[okj], fi[oki])]
+        _ZS_FULL = np.maximum(z, 0)
+    return _ZS_FULL
+
+
+def fill_missing(fields, missing):
+    """câmpurile lipsă: cele care se pot calcula fizic se calculează (relieful, presiunea redusă la nivelul mării,
+       presiunea la sol, fracția de ninsoare), celelalte primesc zero doar ca să păstreze formatul și sunt marcate
+       lipsă în meta (pagina nu le afișează)"""
+    shp = fields["t2m"]["v"].shape
+    pr = fields["prectot"]
+    MISSING.update(missing)
+    if "zsfc" in missing:
+        z = orog_full()
+        fields["zsfc"] = {"v": (z if z.shape == shp else np.zeros(shp, np.float32)) * G0, "p1": 0, "p2": 0}
+        DERIVED.add("zsfc")
+    Rd = 287.05
+    if "mslp" in missing:
+        # stratul 0 m – nivelul de 1000 hPa (|z| sub ~300 m): ecuația hipsometrică cu T de la 1000 hPa
+        fields["mslp"] = {"v": (100000.0 * np.exp(fields["z1000"]["v"] / (Rd * fields["t1000"]["v"]))).astype(np.float32),
+                          "p1": 0, "p2": 0}
+        DERIVED.add("mslp")
+    if "sp" in missing:
+        zs = fields["zsfc"]["v"] / G0
+        Tm = fields["t2m"]["v"] + 0.0065 * zs / 2.0
+        fields["sp"] = {"v": (fields["mslp"]["v"] * np.exp(-G0 * zs / (Rd * Tm))).astype(np.float32), "p1": 0, "p2": 0}
+        DERIVED.add("sp")
+    if "lssnow" in missing:
+        # fracția de ninsoare din temperatura la 2 m: 1 la ≤ 0 °C, 0 la ≥ +2 °C (pragul de 50 % ~ +1 °C, Jennings et
+        # al. 2018); fără ninsoare când la 850 hPa e peste +1 °C (strat cald: ploaie sau ploaie care îngheață)
+        Tc = fields["t2m"]["v"] - 273.15
+        frac = np.clip((2.0 - Tc) / 2.0, 0, 1) * (fields["t850"]["v"] <= 274.15)
+        fields["lssnow"] = {"v": (np.clip(pr["v"], 0, None) * frac).astype(np.float32), "p1": pr["p1"], "p2": pr["p2"]}
+        DERIVED.add("lssnow")
+    for n in sorted(set(WANT.values()) - set(fields)):
+        acc = n in ("crain",)
+        fields[n] = {"v": np.zeros(shp, np.float32), "p1": pr["p1"] if acc else 0, "p2": pr["p2"] if acc else 0}
 
 
 def crop(fields):
@@ -218,10 +291,17 @@ def crop(fields):
     return fields
 
 
+def levels_in(fields):
+    """nivelurile de presiune prezente efectiv (setul redus ANM are doar 1000, 850, 700 și 500 hPa)"""
+    return [L for L in LEVELS if all(("%s%d" % (n, L)) in fields and ("%s%d" % (n, L)) not in MISSING
+                                     for n in UA_PARAMS.values())]
+
+
 def derive(fields):
     zs = fields["zsfc"]["v"] / G0
-    T = np.stack([fields["t%d" % L]["v"] for L in LEVELS])
-    Z = np.stack([fields["z%d" % L]["v"] for L in LEVELS]) / G0
+    LV = levels_in(fields)
+    T = np.stack([fields["t%d" % L]["v"] for L in LV])
+    Z = np.stack([fields["z%d" % L]["v"] for L in LV]) / G0
     fields["frz"] = {"v": freezing_level(fields["t2m"]["v"], zs, T, Z), "p1": 0, "p2": 0}
     fields["thick"] = {"v": ((fields["z500"]["v"] - fields["z1000"]["v"]) / G0 / 10).astype(np.float32), "p1": 0, "p2": 0}
     return fields
@@ -325,7 +405,10 @@ def refine_fields(fields):
     F["prectot"]["v"] = Pf
     F["lssnow"]["v"] = (Pf * frac).astype(np.float32)
     F["crain"]["v"] = np.minimum(np.clip(v("crain"), 0, None) * ratio, Pf).astype(np.float32)
-    # nori joși / totali după umezeala rafinată
+    # nori joși / totali după umezeala rafinată (doar când ANM dă norii pe niveluri)
+    if {"lcc", "mcc", "hcc"} & MISSING:
+        F["zsfc"]["v"] = (zf * G0).astype(np.float32)
+        return F
     d = rh - rh_c
     lcc = np.clip(v("lcc"), 0, 100)
     lf = np.clip(np.where(d > 0, lcc + (100 - lcc) * np.clip(d / 20.0, 0, 1) * np.clip((rh - 80) / 15.0, 0, 1),
@@ -381,7 +464,7 @@ def write_hour(tmp, h, fields):
     write_js(os.path.join(tmp, "h%02d.js" % h), "ALARO_DATA", h, out)
     ua = {"h": h, "f": {}}
     for p, n in UA_PARAMS.items():
-        for L in LEVELS:
+        for L in levels_in(fields):
             v = fields["%s%d" % (n, L)]["v"][::UA_STEP, ::UA_STEP]
             k0, st, d = enc_field(v, UA_STEP_BY[n])
             ua["f"]["%s%d" % (n, L)] = {"k0": k0, "st": st, "d": d}
@@ -421,6 +504,8 @@ def update(force):
         log.info("deja la zi: rularea %s, %d ore", run, len(hours))
         return
     log.info("rularea %s, ore disponibile: %s", run, hours)
+    MISSING.clear(); DERIVED.clear()
+    levs = None
     tmp = DATA + "_nou"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -430,6 +515,7 @@ def update(force):
     with ThreadPoolExecutor(max_workers=3) as ex:
         for n, (h, fields) in enumerate(zip(hours, ex.map(lambda h: (h, refine_fields(crop(derive(fetch_hour(run, h))))), hours))):
             fields = fields[1]
+            levs = levels_in(fields) if levs is None else [L for L in levs if L in levels_in(fields)]
             write_hour(tmp, h, fields)
             pint.append([fields["prectot"]["p1"], fields["prectot"]["p2"]])
             if n == 0:
@@ -442,7 +528,11 @@ def update(force):
             log.info("+%02dh gata", h)
             del fields
     write_meteograms(tmp, mg, len(hours))
-    meta = {"format": FORMAT, "run": run, "hours": hours, "pint": pint, "levels": LEVELS,
+    if MISSING:
+        log.warning("set redus ANM: lipsesc %s; calculate: %s; niveluri: %s", ", ".join(sorted(MISSING - DERIVED)),
+                    ", ".join(sorted(DERIVED)) or "–", levs)
+    meta = {"format": FORMAT, "run": run, "hours": hours, "pint": pint, "levels": levs or LEVELS,
+            "missing": sorted(MISSING - DERIVED), "derived": sorted(DERIVED),
             "grid": {"w": CW, "h": CH, "lon0": FLON0, "lat0": FLAT0, "dlon": FDLON, "dlat": FDLAT},
             "refined": "relief ALADIN 2,3 km",
             "ua_step": UA_STEP, "mg": {"step": MG_STEP, "tile": MG_TILE},
