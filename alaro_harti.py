@@ -42,7 +42,7 @@ import numpy as np
 BASE = "https://opendata.geo.meteoromania.ro/nwp/alaro4/"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
-FORMAT = 6                      # schimbă la modificarea structurii datelor (6 = rafinat pe grila ALADIN 2,3 km)
+FORMAT = 7                      # schimbă la modificarea structurii datelor (6 = rafinat pe grila ALADIN 2,3 km; 7 = precipitațiile pe intervalul dintre două ore)
 
 # grila ALARO-4: 501 x 373, 16.5E..41.5E, 37.99N..51.01N, 0.05 x 0.035 grade
 NI, NJ = 501, 373
@@ -298,6 +298,33 @@ def levels_in(fields):
                                      for n in UA_PARAMS.values())]
 
 
+CUMUL = ("prectot", "lssnow", "crain")                 # cantități de la începutul rulării (p1 = 0 la fiecare oră)
+
+
+def pe_interval(inainte, fields):
+    """Precipitațiile dintre ora precedentă și ora aceasta, din cantitățile cumulate ale ANM. Întoarce cumulul brut, pentru ora următoare.
+
+    Trebuie făcut ÎNAINTE de refine_fields: factorul de relief depinde de vântul orei, deci aplicat cumulului ar muta și ploaia căzută deja
+    (pe rularea 23.12.2026: scăderi de până la 5 mm într-o oră). Intervalele care nu pornesc de la aceeași oră cu precedentul (rulările cu pași
+    de 1, 3, 6 h) rămân neschimbate. Ninsoarea calculată din temperatura orei (setul redus ANM) păstrează partea ei din cantitatea intervalului."""
+    brut = {k: dict(fields[k], v=np.clip(np.asarray(fields[k]["v"], np.float32), 0, None)) for k in CUMUL if k in fields}
+    P, P0 = brut["prectot"], (inainte or {}).get("prectot")
+    if P0 is None or P["p1"] != P0["p1"] or not P0["p2"] < P["p2"] or P["v"].shape != P0["v"].shape:
+        return brut
+    dP = np.clip(P["v"] - P0["v"], 0, None)               # scăderile rămase sunt din împachetarea GRIB (la stații cel mult 0,05 mm)
+    for k in brut:
+        if k == "prectot":
+            v = dP
+        elif k in DERIVED:
+            v = np.where(P["v"] > 0, dP * np.clip(brut[k]["v"] / np.maximum(P["v"], 1e-6), 0, 1), 0)
+        elif k in inainte:
+            v = np.minimum(np.clip(brut[k]["v"] - inainte[k]["v"], 0, None), dP)
+        else:
+            continue
+        fields[k] = dict(fields[k], v=v.astype(np.float32), p1=P0["p2"], p2=P["p2"])
+    return brut
+
+
 def derive(fields):
     zs = fields["zsfc"]["v"] / G0
     LV = levels_in(fields)
@@ -538,9 +565,11 @@ def update(force):
     t0 = time.time()
     mg = {}
     pint = []
+    brut = None
     with ThreadPoolExecutor(max_workers=3) as ex:
-        for n, (h, fields) in enumerate(zip(hours, ex.map(lambda h: (h, refine_fields(crop(derive(fetch_hour(run, h))))), hours))):
-            fields = fields[1]
+        for n, (h, fields) in enumerate(zip(hours, ex.map(lambda h: (h, crop(derive(fetch_hour(run, h)))), hours))):
+            brut = pe_interval(brut, fields[1])           # în ordinea orelor, pe grila modelului
+            fields = refine_fields(fields[1])
             levs = levels_in(fields) if levs is None else [L for L in levs if L in levels_in(fields)]
             write_hour(tmp, h, fields)
             pint.append([fields["prectot"]["p1"], fields["prectot"]["p2"]])
