@@ -42,7 +42,7 @@ import numpy as np
 BASE = "https://opendata.geo.meteoromania.ro/nwp/alaro4/"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
-FORMAT = 6                      # schimbă la modificarea structurii datelor (6 = rafinat pe grila ALADIN 2,3 km)
+FORMAT = 7                      # schimbă la modificarea structurii datelor (6 = rafinat pe grila ALADIN 2,3 km; 7 = precipitațiile pe intervalul dintre două ore)
 
 # grila ALARO-4: 501 x 373, 16.5E..41.5E, 37.99N..51.01N, 0.05 x 0.035 grade
 NI, NJ = 501, 373
@@ -252,6 +252,12 @@ def orog_full():
     return _ZS_FULL
 
 
+def parte_ninsoare(fields):
+    """partea de ninsoare din temperatura la 2 m: 1 la ≤ 0 °C, 0 la ≥ +2 °C (pragul de 50 % ~ +1 °C, Jennings et al. 2018); fără ninsoare
+       când la 850 hPa e peste +1 °C (strat cald: ploaie sau ploaie care îngheață)"""
+    return np.clip((2.0 - (fields["t2m"]["v"] - 273.15)) / 2.0, 0, 1) * (fields["t850"]["v"] <= 274.15)
+
+
 def fill_missing(fields, missing):
     """câmpurile lipsă: cele care se pot calcula fizic se calculează (relieful, presiunea redusă la nivelul mării,
        presiunea la sol, fracția de ninsoare), celelalte primesc zero doar ca să păstreze formatul și sunt marcate
@@ -275,15 +281,11 @@ def fill_missing(fields, missing):
         fields["sp"] = {"v": (fields["mslp"]["v"] * np.exp(-G0 * zs / (Rd * Tm))).astype(np.float32), "p1": 0, "p2": 0}
         DERIVED.add("sp")
     if "lssnow" in missing:
-        # fracția de ninsoare din temperatura la 2 m: 1 la ≤ 0 °C, 0 la ≥ +2 °C (pragul de 50 % ~ +1 °C, Jennings et
-        # al. 2018); fără ninsoare când la 850 hPa e peste +1 °C (strat cald: ploaie sau ploaie care îngheață)
-        Tc = fields["t2m"]["v"] - 273.15
-        frac = np.clip((2.0 - Tc) / 2.0, 0, 1) * (fields["t850"]["v"] <= 274.15)
-        fields["lssnow"] = {"v": (np.clip(pr["v"], 0, None) * frac).astype(np.float32), "p1": pr["p1"], "p2": pr["p2"]}
+        fields["lssnow"] = {"v": (np.clip(pr["v"], 0, None) * parte_ninsoare(fields)).astype(np.float32), "p1": pr["p1"], "p2": pr["p2"], "calc": True}
         DERIVED.add("lssnow")
     for n in sorted(set(WANT.values()) - set(fields)):
         acc = n in ("crain",)
-        fields[n] = {"v": np.zeros(shp, np.float32), "p1": pr["p1"] if acc else 0, "p2": pr["p2"] if acc else 0}
+        fields[n] = {"v": np.zeros(shp, np.float32), "p1": pr["p1"] if acc else 0, "p2": pr["p2"] if acc else 0, "lipsa": True}
 
 
 def crop(fields):
@@ -296,6 +298,48 @@ def levels_in(fields):
     """nivelurile de presiune prezente efectiv (setul redus ANM are doar 1000, 850, 700 și 500 hPa)"""
     return [L for L in LEVELS if all(("%s%d" % (n, L)) in fields and ("%s%d" % (n, L)) not in MISSING
                                      for n in UA_PARAMS.values())]
+
+
+CUMUL = ("prectot", "lssnow", "crain")                 # cantități de la începutul rulării (p1 = 0 la fiecare oră)
+
+
+def pe_interval(inainte, fields):
+    """Precipitațiile dintre ora precedentă și ora aceasta, din cantitățile cumulate ale ANM. Întoarce starea pentru ora următoare.
+
+    Trebuie făcut ÎNAINTE de refine_fields: factorul de relief depinde de vântul orei, deci aplicat cumulului ar muta și ploaia căzută deja
+    (pe rularea 23.12.2026: scăderi de până la 5 mm într-o oră). Intervalele care nu pornesc de la aceeași oră cu precedentul (rulările cu pași
+    de 1, 3, 6 h) rămân neschimbate.
+    Cumulul mai scade puțin din împachetarea GRIB: ora ia 0, iar revenirea nu se numără încă o dată (se ține maximul de până acum), deci suma
+    orelor este chiar maximul cumulului.
+    Felul fiecărui câmp vine din câmp ("calc" = calculat, "lipsa" = pus 0), nu din starea comună a rulării. Ninsoarea calculată păstrează
+    partea ei din cantitatea orei; cea măsurată de model este diferența cumulului ei. Între două termene de fel diferit nu se scade: ora în
+    care se schimbă felul se calculează din temperatura ei."""
+    P = np.clip(np.asarray(fields["prectot"]["v"], np.float32), 0, None); p1, p2 = fields["prectot"]["p1"], fields["prectot"]["p2"]
+    stare = {"p1": p1, "p2": p2, "max": {}, "fel": {}}
+    for k in CUMUL:
+        if k in fields:
+            stare["max"][k] = np.clip(np.asarray(fields[k]["v"], np.float32), 0, None); stare["fel"][k] = (bool(fields[k].get("calc")), bool(fields[k].get("lipsa")))
+    x = inainte
+    if x is None or p1 != x["p1"] or not x["p2"] < p2 or P.shape != x["max"]["prectot"].shape:
+        return stare
+    m0 = x["max"]["prectot"]; dP = np.clip(P - m0, 0, None); stare["max"]["prectot"] = np.maximum(P, m0)
+    for k in CUMUL:
+        if k not in fields:
+            continue
+        v, fel, f = stare["max"][k], stare["fel"][k], dict(fields[k], p1=x["p2"], p2=p2)
+        parte = np.where(P > 0, np.clip(v / np.maximum(P, 1e-6), 0, 1), 0)
+        if k == "prectot":
+            f["v"] = dP
+        elif fel[0] or fel[1]:                            # calculată din temperatura orei (sau lipsă: 0)
+            f["v"] = dP * parte
+        elif x["fel"].get(k) == fel:                      # același fel la ambele termene: diferența cumulului
+            f["v"] = np.minimum(np.clip(v - x["max"][k], 0, None), dP); stare["max"][k] = np.maximum(v, x["max"][k])
+        elif k == "lssnow":                               # înainte calculată sau absentă, acum dată de ANM
+            f["v"] = dP * parte_ninsoare(fields); f["calc"] = True
+        else:
+            f["v"] = dP * parte                           # ploaia convectivă: partea medie de până acum
+        fields[k] = dict(f, v=f["v"].astype(np.float32))
+    return stare
 
 
 def derive(fields):
@@ -480,15 +524,16 @@ def derive_precip_types(f):
         f["snc"] = snc; f["fzra"] = fz
 
 
-def write_hour(tmp, h, fields):
+def write_hour(tmp, h, fields, rev=None):
+    """rev: numele publicării, același în meta.js și în toate fișierele ei; cititorii nu amestecă fișiere cu rev diferit"""
     derive_precip_types(fields)
-    out = {"h": h, "f": {}}
+    out = {"h": h, "rev": rev, "f": {}}
     for name in list(STEP):
         f = fields[name]
         k0, st, d = enc_field(f["v"], STEP[name])
         out["f"][name] = {"k0": k0, "st": st, "p1": f["p1"], "p2": f["p2"], "d": d}
     write_js(os.path.join(tmp, "h%02d.js" % h), "ALARO_DATA", h, out)
-    ua = {"h": h, "f": {}}
+    ua = {"h": h, "rev": rev, "f": {}}
     for p, n in UA_PARAMS.items():
         for L in levels_in(fields):
             v = fields["%s%d" % (n, L)]["v"][::UA_STEP, ::UA_STEP]
@@ -504,13 +549,13 @@ def write_orog(tmp, zsfc):
         fh.write("window.ALARO_OROG=" + json.dumps(rec, separators=(",", ":")) + ";\n")
 
 
-def write_meteograms(tmp, mg, nh):
+def write_meteograms(tmp, mg, pint, rev=None):
     os.makedirs(os.path.join(tmp, "mg"))
     ny, nx = mg[MG_VARS[0]].shape[1:]
     for ty in range(0, ny, MG_TILE):
         for tx in range(0, nx, MG_TILE):
             th, tw = min(MG_TILE, ny - ty), min(MG_TILE, nx - tx)
-            obj = {"tw": tw, "th": th, "v": {}}
+            obj = {"tw": tw, "th": th, "rev": rev, "pint": pint, "v": {}}       # pint: cititorul verifică dacă seria e din același set cu meta.js
             for name in MG_VARS:
                 a = mg[name][:, ty:ty + th, tx:tx + tw].astype(np.float64)
                 st = STEP[name] or 0.01
@@ -536,13 +581,19 @@ def update(force):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     t0 = time.time()
+    rev = "%d-%s" % (FORMAT, datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"))
     mg = {}
-    pint = []
+    pint, pint_anm, sn_calc = [], [], []
+    brut = None
     with ThreadPoolExecutor(max_workers=3) as ex:
-        for n, (h, fields) in enumerate(zip(hours, ex.map(lambda h: (h, refine_fields(crop(derive(fetch_hour(run, h))))), hours))):
-            fields = fields[1]
+        for n, (h, fields) in enumerate(zip(hours, ex.map(lambda h: (h, crop(derive(fetch_hour(run, h)))), hours))):
+            pint_anm.append([fields[1]["prectot"]["p1"], fields[1]["prectot"]["p2"]])
+            brut = pe_interval(brut, fields[1])           # în ordinea orelor, pe grila modelului
+            if fields[1]["lssnow"].get("calc"):
+                sn_calc.append(h)
+            fields = refine_fields(fields[1])
             levs = levels_in(fields) if levs is None else [L for L in levs if L in levels_in(fields)]
-            write_hour(tmp, h, fields)
+            write_hour(tmp, h, fields, rev)
             pint.append([fields["prectot"]["p1"], fields["prectot"]["p2"]])
             if n == 0:
                 write_orog(tmp, fields["zsfc"]["v"])
@@ -553,11 +604,14 @@ def update(force):
                 mg[name][n] = fields[name]["v"][::MG_STEP, ::MG_STEP]
             log.info("+%02dh gata", h)
             del fields
-    write_meteograms(tmp, mg, len(hours))
+    write_meteograms(tmp, mg, pint, rev)
     if MISSING:
         log.warning("set redus ANM: lipsesc %s; calculate: %s; niveluri: %s", ", ".join(sorted(MISSING - DERIVED)),
                     ", ".join(sorted(DERIVED)) or "–", levs)
-    meta = {"format": FORMAT, "run": run, "hours": hours, "pint": pint, "levels": levs or LEVELS,
+    meta = {"format": FORMAT, "rev": rev, "run": run, "hours": hours, "pint": pint,
+            "pint_raw": pint_anm,                         # intervalele date de ANM: arată ce era cumulat și ce era deja pe oră
+            "sn_calc": sn_calc,                           # orele cu ninsoarea calculată din temperatură
+            "levels": levs or LEVELS,
             "missing": sorted(MISSING - DERIVED), "derived": sorted(DERIVED),
             "grid": {"w": CW, "h": CH, "lon0": FLON0, "lat0": FLAT0, "dlon": FDLON, "dlat": FDLAT},
             "refined": "relief ALADIN 2,3 km",
