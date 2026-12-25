@@ -7,7 +7,7 @@ const srv = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x'), p = decodeURIComponent(u.pathname); cereri.push(p + u.search);
   let f = p === '/' ? PAG : path.join(radacina, p);
   if (inlocuit) f = inlocuit(p, u.search) || f;
-  if (!fs.existsSync(f)) { r.writeHead(404); return r.end(); }
+  if (f === 503 || !fs.existsSync(f)) { r.writeHead(f === 503 ? 503 : 404); return r.end(); }
   r.writeHead(200, { 'content-type': f.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript' }); fs.createReadStream(f).pipe(r);
 });
 (async () => {
@@ -55,6 +55,21 @@ const srv = http.createServer((q, r) => {
   bine('fișiere din altă publicare: se cer încă o dată fără cache, iar dacă tot nu se potrivesc apare mesajul, nu valori amestecate');
   const adr = async s => { const pg = await deschide(s); await pg.evaluate(`(async()=>{await accField(10,'pr');await loadUARaw(10);await openMeteogram(26,45)})()`); await pg.close(); return cereri.filter(c => /\/(h10|h10_p|m_\d+_\d+)\.js/.test(c)); };
   const a7 = await adr('cumul7'), a6 = await adr('cumul6'); assert(a7.length >= 3 && a7.every(c => !a6.includes(c)), a7 + ' ' + a6); bine('adresele fișierelor diferă între formate: ' + a7[0]);
+  // auditul, runda 2: zona veche, apoi eșec (503 sau tot veche), apoi se deschide din nou aceeași meteogramă
+  const mgx = `(async()=>{await openMeteogram(26,45);const g=mgc.getContext('2d').getImageData(0,0,mgc.width,mgc.height).data;return {pr:mgData&&mgData.pr,sub:document.getElementById('mgsub').textContent,ram:Object.keys(window.ALARO_MG||{}).length,desen:g.some(x=>x>0)}})()`;
+  for (const [meta, vechi] of [['cumul7', 'cumul6'], ['cumul6', 'cumul7'], ['cumul7', 'cumul7b']]) for (const esec of [503, 'veche']) {
+    let stare = 'bun'; const V = p => path.join(BAZA, vechi, p); inlocuit = (p, s) => !/\/m_\d+_\d+\.js$/.test(p) || stare === 'bun' ? null : /-\d{13}$/.test(s) && esec === 503 ? 503 : V(p);
+    const pg = await deschide(meta); let x = await pg.evaluate(mgx); assert(x.desen); const bun = x.pr;
+    stare = 'rău'; await pg.evaluate('delete window.ALARO_MG[Object.keys(window.ALARO_MG)[0]]');
+    for (let k = 0; k < 2; k++) { x = await pg.evaluate(mgx); assert.strictEqual(x.pr, null, meta + ' ' + esec); assert.match(x.sub, /nu e disponibilă/); assert.strictEqual(x.ram, 0); assert.strictEqual(x.desen, false, 'graficul vechi a rămas pe ecran'); }
+    stare = 'bun'; x = await pg.evaluate(mgx); assert.deepStrictEqual(x.pr, bun); assert(x.desen); assert.doesNotMatch(x.sub, /nu e disponibilă/);
+    await pg.evaluate(k => { for (const z in window.ALARO_MG) window.ALARO_MG[z] = { ...window.ALARO_MG[z], rev: 'alta' } }); const nr = cereri.length; x = await pg.evaluate(mgx); assert.deepStrictEqual(x.pr, bun); assert(cereri.length > nr, 'zona din memorie nu a fost verificată');
+    await pg.close(); inlocuit = null;
+  }
+  bine('meteograma: după o reîncercare eșuată zona veche nu rămâne în memorie, graficul se golește, iar la redeschidere se cere din nou');
+  // același format și aceleași intervale, publicare diferită: numai rev le deosebește; fișier de format 7 fără p1/p2
+  { inlocuit = p => /\/h\d\d(_p)?\.js$/.test(p) ? path.join(BAZA, 'cumul7b', p) : null; const pg = await deschide('cumul7'); const x = await pg.evaluate(`(async()=>{const o=[];for(const f of [()=>rawHour(10),()=>loadUARaw(10)]){try{await f();o.push('')}catch(e){o.push(e.message)}}o.push(acelasiSet({rev:META.rev,f:{prectot:{}}},10));return o})()`); assert.match(x[0], /publicată din nou/); assert.match(x[1], /publicată din nou/); assert.strictEqual(x[2], false); await pg.close(); inlocuit = null; }
+  bine('publicări diferite ale aceluiași format nu se amestecă (rev)');
   // 4. istoricul: rularea nouă și una veche cumulată, în același site
   fs.rmSync(path.join(BAZA, 'istoric'), { recursive: true, force: true }); fs.cpSync(path.join(BAZA, 'cumul7'), path.join(BAZA, 'istoric'), { recursive: true }); fs.cpSync(path.join(BAZA, 'cumul6', 'data', R), path.join(BAZA, 'istoric', 'data', '2026122300'), { recursive: true });
   const mv = path.join(BAZA, 'istoric', 'data', '2026122300', 'meta.js'); fs.writeFileSync(mv, fs.readFileSync(mv, 'utf8').replace('"run": "' + R + '"', '"run": "2026122300"')); fs.writeFileSync(path.join(BAZA, 'istoric', 'data', 'runs.js'), 'window.ALARO_RUNS=' + JSON.stringify([R, '2026122300'].map(run => ({ run, updated: 'x', h0: 1, h1: 30 }))) + ';');

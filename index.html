@@ -402,11 +402,13 @@ async function decode(f){const z=await gunzipB64(f.d);return unMED(z,0,W,H,f.k0,
 function magnusTd(T,RH){const a=17.625,b=243.04,g=Math.log(Math.max(RH,1)/100)+a*T/(b+T);return b*g/(a-g)}
 // fișierul brut al unei ore (comprimat), încărcat o singură dată chiar dacă e cerut în paralel; păstrate ultimele 16
 const rawCache=new Map();
-// intervalul de precipitații din fișierul orei trebuie să fie cel din meta.js; altfel sunt din publicări diferite (cache) și nu se amestecă
-function acelasiSet(j,h){const p=j.f&&j.f.prectot,q=PINT0[HOURS.indexOf(h)];return OBS||!p||!q||p.p1===undefined||(p.p1===q[0]&&p.p2===q[1])}
+// fișierul orei trebuie să fie din aceeași publicare cu meta.js: același rev și același interval de precipitații; altfel (cache) nu se amestecă.
+// Formatul 7 are mereu p1/p2; numai fișierele vechi pot fi fără
+function acelasiSet(j,h){if(OBS)return true;if(j.rev!==META.rev)return false;const p=j.f&&j.f.prectot,q=PINT0[HOURS.indexOf(h)];if(!p||!q)return true;return p.p1===undefined?!(META.format>=7):p.p1===q[0]&&p.p2===q[1]}
+const ALTSET='Rularea a fost publicată din nou între timp. Reîncarcă pagina.';
 function rawHour(h){if(rawCache.has(h)){const p=rawCache.get(h);rawCache.delete(h);rawCache.set(h,p);return p}
  const p=(async()=>{const citeste=async u=>{await loadScript(DB+'h'+String(h).padStart(2,'0')+'.js?r='+u);const j=window.ALARO_DATA&&window.ALARO_DATA[h];if(!j)throw new Error('Nu am găsit datele pentru +'+h+'h');delete window.ALARO_DATA[h];return j};
-  let j=await citeste(VER);if(!acelasiSet(j,h)){j=await citeste(VER+'-'+Date.now());if(!acelasiSet(j,h))throw new Error('Rularea a fost publicată din nou între timp. Reîncarcă pagina.')}return j})();
+  let j=await citeste(VER);if(!acelasiSet(j,h)){j=await citeste(VER+'-'+Date.now());if(!acelasiSet(j,h))throw new Error(ALTSET)}return j})();
  rawCache.set(h,p);p.catch(()=>rawCache.delete(h));while(rawCache.size>16)rawCache.delete(rawCache.keys().next().value);return p}
 // orele decodate complet ocupă ~15 MB fiecare: păstrez doar ultimele 6 (altfel telefonul rămâne fără memorie la animație)
 function cacheHour(h,p){cache.set(h,p);while(cache.size>6)cache.delete(cache.keys().next().value)}
@@ -452,7 +454,8 @@ function loadHour(h){ if(cache.has(h))return cache.get(h);
 // niveluri de presiune: 8 km, decodate la cerere și interpolate pe grila de 4 km
 const UAW=Math.ceil(W/(META.ua_step||2)),UAH=Math.ceil(H/(META.ua_step||2)),UAS=META.ua_step||2;
 const uaRaw=new Map(),uaCache=new Map();
-function loadUARaw(h){if(uaRaw.has(h))return uaRaw.get(h);const p=(async()=>{await loadScript(DB+'h'+String(h).padStart(2,'0')+'_p.js?r='+VER);const j=window.ALARO_UA&&window.ALARO_UA[h];if(!j)throw new Error('Nu am găsit nivelurile de presiune pentru +'+h+'h');delete window.ALARO_UA[h];return j})();uaRaw.set(h,p);p.catch(()=>uaRaw.delete(h));return p}
+function loadUARaw(h){if(uaRaw.has(h))return uaRaw.get(h);const p=(async()=>{const citeste=async u=>{await loadScript(DB+'h'+String(h).padStart(2,'0')+'_p.js?r='+u);const j=window.ALARO_UA&&window.ALARO_UA[h];if(!j)throw new Error('Nu am găsit nivelurile de presiune pentru +'+h+'h');delete window.ALARO_UA[h];return j};
+  let j=await citeste(VER);if(!OBS&&j.rev!==META.rev){j=await citeste(VER+'-'+Date.now());if(j.rev!==META.rev)throw new Error(ALTSET)}return j})();uaRaw.set(h,p);p.catch(()=>uaRaw.delete(h));return p}
 async function uaField(h,name){const key=h+'/'+name;if(uaCache.has(key))return uaCache.get(key);
  const j=await loadUARaw(h);const f=j.f[name];if(!f)throw new Error('Lipsește '+name);const s=unMED(await gunzipB64(f.d),0,UAW,UAH,f.k0,f.st,new Float32Array(UAW*UAH));
  const out=new Float32Array(W*H);for(let jj=0;jj<H;jj++){const y=jj/UAS,y0=Math.min(UAH-2,Math.floor(y)),wy=Math.min(1,y-y0);for(let ii=0;ii<W;ii++){const x=ii/UAS,x0=Math.min(UAW-2,Math.floor(x)),wx=Math.min(1,x-x0);
@@ -816,7 +819,13 @@ buildRunSel();
 /* ---------- meteogramă ---------- */
 const MG=META.mg||{step:2,tile:16};const MGW=Math.ceil(W/MG.step),MGH=Math.ceil(H/MG.step);
 const mgPanel=document.getElementById('mgpanel'),mgc=document.getElementById('mgc'),mgread=document.getElementById('mgread');
-let mgData=null;
+let mgData=null,mgReq=0;
+// zona de meteogramă, verificată la fiecare folosire, și din memorie; una din altă publicare se cere încă o dată fără cache și nu rămâne niciodată în memorie
+async function mgZona(key){const M=window.ALARO_MG=window.ALARO_MG||{},bun=q=>q&&q.rev===META.rev&&(META.format>=7||q.pint?JSON.stringify(q.pint)===JSON.stringify(PINT0):true);
+ if(bun(M[key]))return M[key];
+ for(const u of [VER,VER+'-'+Date.now()]){delete M[key];await loadScript(DB+'mg/m_'+key+'.js?r='+u);const q=M[key];if(bun(q))return q;delete M[key]}
+ throw new Error('rularea a fost publicată din nou între timp; reîncarcă pagina')}
+function mgGol(){mgData=null;mgGeom=null;mgread.textContent='';mgc.getContext('2d').clearRect(0,0,mgc.width,mgc.height)}
 function closeMeteogram(){mgPanel.classList.remove('full');mgPanel.style.display='none';mgData=null;if(map&&map.getSource('pt'))map.getSource('pt').setData({type:'FeatureCollection',features:[]})}
 document.getElementById('mgclose').onclick=closeMeteogram;
 function mgFull(on){if(EMBED)on=false;mgPanel.classList.toggle('full',on);const b=document.getElementById('mgfull');b.textContent=on?'🗗':'⛶';b.title=b.ariaLabel=on?'Înapoi la hartă':'Pe toată pagina';
@@ -829,17 +838,17 @@ async function openMeteogram(lon,lat){if(OBS)return;const i=Math.round((lon-G.lo
  if(map&&map.getSource('pt'))map.getSource('pt').setData({type:'Feature',properties:{},geometry:{type:'Point',coordinates:[plon,plat]}});
  mgPanel.style.display='flex';document.getElementById('mgtitle').textContent=nearCity(plon,plat);
  document.getElementById('mgsub').textContent=dc(plat,2)+'° N, '+dc(plon,2)+'° E'+(OROG?' · altitudine relief '+Math.round(OROG[Math.round(mj*MG.step)*W+Math.round(mi*MG.step)])+' m':'')+' · se încarcă…';
- try{if(!(window.ALARO_MG&&window.ALARO_MG[key])){const bun=()=>{const q=window.ALARO_MG&&window.ALARO_MG[key];return q&&(META.format>=7||q.pint?JSON.stringify(q.pint)===JSON.stringify(PINT0):true)};await loadScript(DB+'mg/m_'+key+'.js?r='+VER);
-   if(!bun()){await loadScript(DB+'mg/m_'+key+'.js?r='+VER+'-'+Date.now());if(!bun()){delete window.ALARO_MG[key];throw new Error('rularea a fost publicată din nou între timp; reîncarcă pagina')}}}const T=window.ALARO_MG[key];const li=mi-tx*MG.tile,lj=mj-ty*MG.tile,nh=HOURS.length;
+ const my=++mgReq;try{const T=await mgZona(key);if(my!==mgReq)return;const li=mi-tx*MG.tile,lj=mj-ty*MG.tile,nh=HOURS.length;
   const S={};const sl=T.th*T.tw,tmp=new Float32Array(sl);for(const name in T.v){const f=T.v[name];const zz=await gunzipB64(f.d);const s=new Float32Array(nh);for(let n=0;n<nh;n++){unMED(zz,n*sl,T.tw,T.th,f.k0,f.st,tmp);s[n]=tmp[lj*T.tw+li]}S[name]=s}
   if(CUMR){const c=S.prectot.map(x=>Math.max(0,x)),z=S.lssnow.map(x=>Math.max(0,x)),v=S.crain.map(x=>Math.max(0,x));
    for(let n=1;n<nh;n++)if(CUM[n]){const d=Math.max(0,c[n]-c[n-1]);S.prectot[n]=d;S.lssnow[n]=DERIV.has('lssnow')?(c[n]>0?d*Math.min(1,z[n]/c[n]):0):Math.min(d,Math.max(0,z[n]-z[n-1]));S.crain[n]=Math.min(d,Math.max(0,v[n]-v[n-1]))}}
+  if(my!==mgReq)return;
   const s=x=>Array.from(x);const t=s(S.t2m).map(x=>x-273.15),rh=s(S.rh2m).map(x=>Math.min(100,Math.max(0,x)));
   mgData={t,td:t.map((T,n)=>magnusTd(T,rh[n])),ta:t.map((T,n)=>T+0.33*(rh[n]/100*6.105*Math.exp(17.27*T/(237.7+T)))-0.70*Math.hypot(S.u10[n],S.v10[n])-4),
    w:s(S.u10).map((u,n)=>Math.hypot(u,S.v10[n])*3.6),u:s(S.u10),v:s(S.v10),g:s(S.ug).map((u,n)=>Math.hypot(u,S.vg[n])*3.6),p:s(S.mslp).map(x=>x/100),
    pr:s(S.prectot).map(x=>Math.max(0,x)),sn:s(S.lssnow).map(x=>Math.max(0,x)),cr:s(S.crain).map(x=>Math.max(0,x)),cl:s(S.lcc),cm:s(S.mcc),ch:s(S.hcc),c:s(S.tcc),frz:s(S.frz),rh};
   document.getElementById('mgsub').textContent=document.getElementById('mgsub').textContent.replace(' · se încarcă…','');drawMeteogram()}
- catch(e){document.getElementById('mgsub').textContent='Meteograma nu e disponibilă: '+e.message}}
+ catch(e){if(my!==mgReq)return;mgGol();document.getElementById('mgsub').textContent='Meteograma nu e disponibilă: '+e.message}}
 const MGROWS=[{k:'t',h:120,lab:'Temperatură °C'},{k:'pr',h:80,lab:'Precipitații mm/h'},{k:'w',h:80,lab:'Vânt km/h'},{k:'c',h:54,lab:'Nori'},{k:'p',h:70,lab:'Presiune hPa'},{k:'frz',h:70,lab:'Izoterma 0 °C (m)'}];
 let mgGeom=null;
 function drawMeteogram(hover){if(!mgData)return;const dpr=window.devicePixelRatio||1,Wc=mgc.parentElement.clientWidth;const L=58,R=16,TOP=40,GAP=18;

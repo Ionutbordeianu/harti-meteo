@@ -524,15 +524,16 @@ def derive_precip_types(f):
         f["snc"] = snc; f["fzra"] = fz
 
 
-def write_hour(tmp, h, fields):
+def write_hour(tmp, h, fields, rev=None):
+    """rev: numele publicării, același în meta.js și în toate fișierele ei; cititorii nu amestecă fișiere cu rev diferit"""
     derive_precip_types(fields)
-    out = {"h": h, "f": {}}
+    out = {"h": h, "rev": rev, "f": {}}
     for name in list(STEP):
         f = fields[name]
         k0, st, d = enc_field(f["v"], STEP[name])
         out["f"][name] = {"k0": k0, "st": st, "p1": f["p1"], "p2": f["p2"], "d": d}
     write_js(os.path.join(tmp, "h%02d.js" % h), "ALARO_DATA", h, out)
-    ua = {"h": h, "f": {}}
+    ua = {"h": h, "rev": rev, "f": {}}
     for p, n in UA_PARAMS.items():
         for L in levels_in(fields):
             v = fields["%s%d" % (n, L)]["v"][::UA_STEP, ::UA_STEP]
@@ -548,13 +549,13 @@ def write_orog(tmp, zsfc):
         fh.write("window.ALARO_OROG=" + json.dumps(rec, separators=(",", ":")) + ";\n")
 
 
-def write_meteograms(tmp, mg, pint):
+def write_meteograms(tmp, mg, pint, rev=None):
     os.makedirs(os.path.join(tmp, "mg"))
     ny, nx = mg[MG_VARS[0]].shape[1:]
     for ty in range(0, ny, MG_TILE):
         for tx in range(0, nx, MG_TILE):
             th, tw = min(MG_TILE, ny - ty), min(MG_TILE, nx - tx)
-            obj = {"tw": tw, "th": th, "pint": pint, "v": {}}       # pint: cititorul verifică dacă seria e din același set cu meta.js
+            obj = {"tw": tw, "th": th, "rev": rev, "pint": pint, "v": {}}       # pint: cititorul verifică dacă seria e din același set cu meta.js
             for name in MG_VARS:
                 a = mg[name][:, ty:ty + th, tx:tx + tw].astype(np.float64)
                 st = STEP[name] or 0.01
@@ -580,6 +581,7 @@ def update(force):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     t0 = time.time()
+    rev = "%d-%s" % (FORMAT, datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"))
     mg = {}
     pint, pint_anm, sn_calc = [], [], []
     brut = None
@@ -591,7 +593,7 @@ def update(force):
                 sn_calc.append(h)
             fields = refine_fields(fields[1])
             levs = levels_in(fields) if levs is None else [L for L in levs if L in levels_in(fields)]
-            write_hour(tmp, h, fields)
+            write_hour(tmp, h, fields, rev)
             pint.append([fields["prectot"]["p1"], fields["prectot"]["p2"]])
             if n == 0:
                 write_orog(tmp, fields["zsfc"]["v"])
@@ -602,11 +604,11 @@ def update(force):
                 mg[name][n] = fields[name]["v"][::MG_STEP, ::MG_STEP]
             log.info("+%02dh gata", h)
             del fields
-    write_meteograms(tmp, mg, pint)
+    write_meteograms(tmp, mg, pint, rev)
     if MISSING:
         log.warning("set redus ANM: lipsesc %s; calculate: %s; niveluri: %s", ", ".join(sorted(MISSING - DERIVED)),
                     ", ".join(sorted(DERIVED)) or "–", levs)
-    meta = {"format": FORMAT, "run": run, "hours": hours, "pint": pint,
+    meta = {"format": FORMAT, "rev": rev, "run": run, "hours": hours, "pint": pint,
             "pint_raw": pint_anm,                         # intervalele date de ANM: arată ce era cumulat și ce era deja pe oră
             "sn_calc": sn_calc,                           # orele cu ninsoarea calculată din temperatură
             "levels": levs or LEVELS,

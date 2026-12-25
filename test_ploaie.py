@@ -83,7 +83,7 @@ class Interval(unittest.TestCase):
                 f["zsfc"] = {"v": np.zeros(S, np.float32), "p1": 0, "p2": 0}; return f
             with tempfile.TemporaryDirectory() as d, mock.patch.object(a, "DATA", os.path.join(d, "data")), mock.patch.object(a, "HERE", d), mock.patch.object(a, "latest_run", lambda: ("2026122400", [1, 2, 3, 4, 5, 6])), \
                     mock.patch.object(a, "fetch_hour", aduce), mock.patch.object(a, "derive", lambda f: f), mock.patch.object(a, "crop", lambda f: f), mock.patch.object(a, "refine_fields", lambda f: f), mock.patch.object(a, "MG_VARS", ["prectot", "lssnow"]), \
-                    mock.patch.object(a, "write_hour", lambda t, h, f: scrise.update({h: tuple(round(float(f[k]["v"].mean()), 3) for k in ("prectot", "lssnow"))})), mock.patch.object(a, "write_orog", lambda *x: None), mock.patch.object(a, "levels_in", lambda f: [850]):
+                    mock.patch.object(a, "write_hour", lambda t, h, f, *_: scrise.update({h: tuple(round(float(f[k]["v"].mean()), 3) for k in ("prectot", "lssnow"))})), mock.patch.object(a, "write_orog", lambda *x: None), mock.patch.object(a, "levels_in", lambda f: [850]):
                 a.update(True); m = a._read_meta_file(os.path.join(d, "data", "2026122400", "meta.js"))
                 mg = open(os.path.join(d, "data", "2026122400", "mg", "m_0_0.js"), encoding="utf-8").read()
             rez.append(scrise); self.assertEqual(m["pint_raw"], [[0, h] for h in range(1, 7)]); self.assertEqual(m["pint"], [[h - 1, h] for h in range(1, 7)]); self.assertEqual(m["sn_calc"], [3, 4]); self.assertIn('"pint":[[0,1],[1,2]', mg)
